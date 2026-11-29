@@ -1,5 +1,6 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, render_template
 import asyncio
+import base64
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 import binascii
@@ -12,12 +13,53 @@ import visit_count_pb2
 from google.protobuf.message import DecodeError
 from collections import OrderedDict
 
-app = Flask(__name__)
+app = Flask(__name__, template_folder='templates')
+
+
+@app.route("/api", methods=["GET"])
+def api_info():
+    return jsonify({"status": "ok", "service": "LIKE API", "endpoints": ["/", "/like", "/remain", "/token-info"]})
 
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "ok", "service": "LIKE API", "endpoints": ["/like", "/remain"]})
+    return render_template("index.html")
+
+
+def decode_token(token):
+    try:
+        payload = token.split(".")[1]
+        padding = "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload + padding))
+    except Exception:
+        return None
+
+
+def token_expired(token):
+    data = decode_token(token)
+    if not data:
+        return True
+    return int(data.get("exp", 0)) < int(__import__("time").time())
+
+
+@app.route("/token-info", methods=["GET"])
+def token_info():
+    try:
+        with open("token_ind.json", "r") as f:
+            tokens = json.load(f)
+        token = tokens[0]["token"] if tokens else ""
+        nickname = "-"
+        account_id = "-"
+        expired = True
+        if token:
+            data = decode_token(token)
+            nickname = data.get("nickname", "-") if data else "-"
+            account_id = data.get("account_id", "-") if data else "-"
+            expired = token_expired(token)
+        return jsonify({"nickname": nickname, "account_id": account_id, "region": "IND", "expired": expired})
+    except Exception as e:
+        app.logger.error(f"Error loading token info: {e}")
+        return jsonify({"nickname": "-", "account_id": "-", "region": "IND", "expired": True})
 
 # ✅ Valid API keys
 VALID_API_KEYS = {
@@ -193,14 +235,32 @@ def handle_requests():
 
             tokens = load_tokens(region)
             if not tokens:
-                raise Exception("Failed to load tokens.")
+                return app.response_class(
+                    response=json.dumps({"error": "Failed to load tokens.", "status": 0}, separators=(',', ':')),
+                    status=500,
+                    mimetype='application/json'
+                )
             token = tokens[0]['token']
+            if token_expired(token):
+                return app.response_class(
+                    response=json.dumps({"error": "Token expired. Please replace token_ind.json with a valid Free Fire token.", "status": 0}, separators=(',', ':')),
+                    status=500,
+                    mimetype='application/json'
+                )
             encrypted_uid = enc(uid)
             if encrypted_uid is None:
-                raise Exception("Encryption of UID failed.")
+                return app.response_class(
+                    response=json.dumps({"error": "Encryption of UID failed.", "status": 0}, separators=(',', ':')),
+                    status=500,
+                    mimetype='application/json'
+                )
             before = make_request(encrypted_uid, region, token)
             if before is None:
-                raise Exception("Failed to get initial info.")
+                return app.response_class(
+                    response=json.dumps({"error": "Free Fire API not responding. Please try again later.", "status": 0}, separators=(',', ':')),
+                    status=500,
+                    mimetype='application/json'
+                )
             before_like = before.AccountInfo.Likes
 
             if region == "IND":
@@ -210,11 +270,18 @@ def handle_requests():
             else:
                 url = "https://clientbp.ggpolarbear.com/LikeProfile"
 
-            asyncio.run(send_multiple_requests(uid, region, url))
+            try:
+                asyncio.run(send_multiple_requests(uid, region, url))
+            except Exception as e:
+                app.logger.error(f"send_multiple_requests failed: {e}")
 
             after = make_request(encrypted_uid, region, token)
             if after is None:
-                raise Exception("Failed to get final info.")
+                return app.response_class(
+                    response=json.dumps({"error": "Free Fire API not responding after sending likes. Please try again later.", "status": 0}, separators=(',', ':')),
+                    status=500,
+                    mimetype='application/json'
+                )
             after_like = after.AccountInfo.Likes
             like_given = after_like - before_like
             status = 1 if like_given > 0 else 2
@@ -249,7 +316,11 @@ def handle_requests():
 
     except Exception as e:
         app.logger.error(f"Error: {e}")
-        return {"error": str(e)}, 500
+        return app.response_class(
+            response=json.dumps({"error": "Server error: " + str(e), "status": 0}, separators=(',', ':')),
+            status=500,
+            mimetype='application/json'
+        )
 
 
 # 🆕 /remain endpoint
